@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, fade_late, go, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, fade_late, go, go_with_velocity, scale, single, span, ui_color, Glass};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -52,9 +52,13 @@ impl Carrier {
     }
     /// Go there and disappear.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> Result<()> {
+        self.leave_with_velocity(to, on, after, time, None)
+    }
+    /// Give the vertical spring a push without resetting the current position.
+    pub fn leave_with_velocity(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration, vy: Option<f32>) -> Result<()> {
         self.gone.set(Some(Instant::now() + after + time));
         go(&self.visual, h!("Offset.X"), None, to.x, on, after)?;
-        go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
+        go_with_velocity(&self.visual, h!("Offset.Y"), None, to.y, on, after, vy)?;
         scale(&self.visual, None, to.scale, on, after)?;
         fade_late(&self.visual, 0.0, time, after)
     }

@@ -205,6 +205,14 @@ impl Motion {
     pub fn sink(&self) -> Option<Spring> {
         self.spring(18.0, 1.0)
     }
+    /// Start a little towards the desktop before going over the edge. Scale the velocity
+    /// with the spring so the height of the lift is independent of the chosen speed.
+    pub fn sink_velocity(&self, distance: f32, near: f32) -> Option<f32> {
+        if self.style == Style::Calm {
+            return None;
+        }
+        Some(-distance * self.sink()?.omega * (0.36 + 0.22 * near))
+    }
     /// How long that can be seen.
     pub fn sinking(&self) -> Duration {
         self.time(260.0)
@@ -269,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_lifts_once_before_leaving_either_edge() {
+        for speed in [Speed::Relaxed, Speed::Normal, Speed::Snappy] {
+            let m = Motion { speed, ..Default::default() };
+            for distance in [-76.0f32, 76.0] {
+                for (near, height) in [(0.0, 2.0..4.0), (1.0, 5.0..8.0)] {
+                    let v = m.sink_velocity(distance, near).unwrap();
+                    let at = |part| m.sink().unwrap().sample(0.0, v, distance, m.sinking().as_secs_f32() * part);
+                    assert!(height.contains(&(-at(0.08).0 * distance.signum())));
+                    assert!(at(0.25).1 * distance > 0.0);
+                    assert!((0.9..=1.0).contains(&(at(1.0).0 / distance)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn it_is_there_when_it_says_so() {
         let t0 = Instant::now();
         for z in [0.5, 0.78, 1.0, 1.6] {
@@ -311,6 +335,7 @@ mod tests {
     #[test]
     fn reduced_motion_is_instant() {
         let m = Motion { reduced: true, ..Default::default() };
+        assert!(m.sink_velocity(76.0, 1.0).is_none() && m.sinking().is_zero());
         assert!(m.panel().is_none() && m.content_in().is_zero());
         let mut a = Animated::new(0.0);
         a.go(Instant::now(), 5.0, m.panel());
@@ -328,6 +353,7 @@ mod tests {
     #[test]
     fn calm_never_overshoots() {
         let m = Motion { style: Style::Calm, ..Default::default() };
+        assert!(m.sink_velocity(76.0, 1.0).is_none());
         assert_eq!(m.panel().unwrap().overshoot(), 0.0);
         assert_eq!(m.emerge(1.0).unwrap().overshoot(), 0.0);
         assert!(m.hop().is_zero());

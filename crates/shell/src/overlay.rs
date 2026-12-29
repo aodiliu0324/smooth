@@ -1159,6 +1159,7 @@ impl Overlay {
         let mut longest = Duration::ZERO;
         for (i, s, c, on) in list {
             let f = far(s.rect);
+            let near = (1.0 - f / 600.0).max(0.0);
             // Gathered under the pointer, from where they spread out.
             let pull = if self.alone { 0.0 } else { ((x - s.rect.cx()) * 0.24).clamp(-150.0, 150.0) * self.scale };
             let _ = if on {
@@ -1167,13 +1168,14 @@ impl Overlay {
                     let _ = s.page.emerge(&cx, x - s.rect.x, after);
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
-                let near = (1.0 - f / 600.0).max(0.0);
                 c.enter(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
             } else {
                 // The furthest go first, the last one is where the pointer was.
-                let after = motion.wave((last - f) * 0.4);
+                let vy = if self.kept_off || self.alone { None } else { motion.sink_velocity(dy, near) };
+                let (spread, scale) = if vy.is_some() { (0.8, 0.68 - 0.14 * near) } else { (0.4, 0.72) };
+                let after = motion.wave((last - f) * spread);
                 longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.sinking())
+                c.leave_with_velocity(Away { x: pull * 0.6, y: dy, scale }, motion.sink(), after, motion.sinking(), vy)
             };
         }
         longest + motion.sinking()
