@@ -305,6 +305,7 @@ pub enum Act {
     TodoDone(usize),
     TodoDelete(usize),
     NoteOpen(u32),
+    Chat(smooth_core::chat::Origin),
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(u32),
@@ -458,6 +459,7 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
+    Chat(smooth_core::chat::Origin),
     /// A thread of T3 Code.
     Thread(String),
     /// A file that was downloaded.

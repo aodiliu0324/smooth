@@ -917,6 +917,23 @@ impl Hover {
     }
 }
 
+/// Open the icon's owner from a notification. The pointer never entered the tray:
+/// a mouse move here would start a preview with no matching hover state to end it.
+pub fn activate(i: &Icon, pid: u32) {
+    if pid == 0 || !reachable(i) || owner_pid(i) != pid {
+        return;
+    }
+    let _ = unsafe { AllowSetForegroundWindow(pid) };
+    let (x, y) = crate::util::cursor();
+    let send = |msg| tell(i, msg, x, y);
+    send(WM_LBUTTONDBLCLK);
+    send(WM_LBUTTONUP);
+    send(WM_MOUSELEAVE);
+    if i.version >= 4 {
+        send(NIN_POPUPCLOSE);
+    }
+}
+
 /// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
     unsafe {
@@ -966,6 +983,33 @@ pub fn double_click_time() -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activating_from_a_notification_does_not_start_a_tray_preview() {
+        const CALLBACK: u32 = WM_APP + 9;
+        thread_local!(static EVENTS: RefCell<Vec<u32>> = const { RefCell::new(vec![]) });
+        unsafe extern "system" fn receive(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == CALLBACK {
+                EVENTS.with_borrow_mut(|v| v.push((l.0 & 0xffff) as u32));
+            }
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let h = unsafe {
+            let wc = WNDCLASSW { lpfnWndProc: Some(receive), lpszClassName: w!("SmoothTrayActivationTest"), ..Default::default() };
+            RegisterClassW(&wc);
+            CreateWindowExW(Default::default(), wc.lpszClassName, None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let pid = std::process::id();
+        let mut icon = Icon { hwnd: id(h), callback: CALLBACK, uid: 7, ..Default::default() };
+        activate(&icon, pid + 1);
+        assert!(EVENTS.take().is_empty());
+        activate(&icon, pid);
+        assert_eq!(EVENTS.take(), [WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSELEAVE]);
+        icon.version = 4;
+        activate(&icon, pid);
+        assert_eq!(EVENTS.take(), [WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSELEAVE, NIN_POPUPCLOSE]);
+        let _ = unsafe { DestroyWindow(h) };
+    }
+
     fn wire(what: u32, uid: u32, flags: u32, tip: &str) -> Vec<u8> {
         let mut b = vec![0u8; 8 + 956];
         let mut put = |at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());

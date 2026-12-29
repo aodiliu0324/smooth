@@ -6,6 +6,7 @@ use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
 use crate::win;
+use smooth_core::chat::{Client, Origin, Target};
 use smooth_core::config::{Island, Several, Tool, Tools};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
@@ -386,6 +387,13 @@ impl App {
                     self.act(Act::Url(link), at);
                 }
             }
+            Act::Chat(source) => {
+                if self.st.toast.as_ref().is_some_and(|t| t.to == To::Chat(source)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::NOTES;
+                    self.open_chat(source);
+                }
+            }
             Act::NoteOpen(id) => {
                 let note = self.st.note(id).cloned();
                 // After a while of focus: to the break that has begun, and to what came in the meantime.
@@ -393,6 +401,7 @@ impl App {
                 self.dismiss(id);
                 match note {
                     _ if home => self.open(What::Home, Some(at.monitor), None),
+                    Some(ref n) if self.open_chat_notification(n) => {}
                     Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
                     Some(n) if n.tray.as_ref().is_some_and(tray::balloon_clicked) => {
                         // Not every program listens. Then its window has to do.
@@ -819,6 +828,41 @@ impl App {
             self.close(true);
         }
     }
+    /// A normal app click may launch it. A chat notification belongs to a running instance only.
+    fn open_chat(&mut self, origin: Origin) {
+        if util::process_path(origin.pid).as_deref().and_then(Client::from_exe) != Some(origin.client) {
+            return;
+        }
+        let windows = self.st.wins.iter().filter(|w| w.pid == origin.pid && Client::from_exe(&w.exe) == Some(origin.client));
+        let windows = windows.map(|w| (w.hwnd, wins::pid(util::hwnd(w.hwnd))));
+        let icons = self.st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(k, i)| (k, i.hwnd, i.uid, tray::owner_pid(i)));
+        let Some(target) = origin.target(windows, icons) else { return };
+        self.close(false);
+        match target {
+            Target::Window(h) => wins::activate(h),
+            Target::Tray(i) => tray::activate(&self.st.tray[i], origin.pid),
+        }
+    }
+
+    /// Windows may replace the flash reminder with a real notification, without a window handle.
+    fn open_chat_notification(&mut self, n: &notify::Note) -> bool {
+        let id = self.st.sender(n);
+        let exe = self.st.app(&id).map_or(id.as_str(), |app| app.target.as_str());
+        let known = Client::from_exe(exe).or_else(|| [Client::WeChat, Client::WeCom].into_iter().find(|c| n.app == c.name()));
+        let Some(client) = known else { return false };
+        let window = self.st.wins.iter().find(|w| Client::from_exe(&w.exe) == Some(client) && self.st.owner.get(&w.hwnd) == Some(&id));
+        let source = window.map(|w| Origin { client, pid: w.pid, hwnd: w.hwnd, uid: None }).or_else(|| {
+            self.st.tray.iter().filter(|i| i.available()).find_map(|i| {
+                let pid = tray::owner_pid(i);
+                (util::process_path(pid).as_deref().and_then(Client::from_exe) == Some(client)).then_some(Origin { client, pid, hwnd: i.hwnd, uid: Some(i.uid) })
+            })
+        });
+        if let Some(src) = source {
+            self.open_chat(src);
+        }
+        true
+    }
+
     fn dismiss(&mut self, id: u32) {
         // Windows may have filed the message of a tray icon under a number of its own.
         let shown = self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == 0 && id == 0);

@@ -499,6 +499,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                         let note = os::notify::Note { title: "Design review".into(), body: format!("{}  Small room", st.clock(990)), ..over(st).note };
                         st.toast = Some(Toast { note, until: soon, to: To::Event(Some("https://meet.jit.si/a".into())) });
                     }
+                    "wechat" | "wecom" => {
+                        let client = if mode == "wechat" { smooth_core::chat::Client::WeChat } else { smooth_core::chat::Client::WeCom };
+                        st.toast = Some(Toast { note: crate::app::App::chat_note(client, String::new()), until: soon, to: To::Sender });
+                    }
                     "toast" => st.toast = st.notes.first().map(|n| Toast { note: n.clone(), until: soon, to: To::Sender }),
                     "download" => {
                         let note = os::notify::Note { title: "win.ini".into(), body: format!("{} · 2.4 MB", tr("Downloaded")), aumid: String::new(), face: None, source: None, ..st.notes[0].clone() };

@@ -11,6 +11,7 @@ use crate::views::{self, topic};
 use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
+use smooth_core::chat::{Client, Origin};
 use smooth_core::color::Color;
 use smooth_core::config::{
     Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Seat, Shows, StartButton, Symbol, TellOn, Theme, Tile,
@@ -333,6 +334,7 @@ pub struct App {
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
+    chats: smooth_core::chat::Reminders,
     /// How many times in a row the screens could not be set up.
     failed: u32,
     /// How often in a row not everything could be painted.
@@ -504,6 +506,7 @@ impl App {
             sings: false,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
+            chats: Default::default(),
             failed: 0,
             unpainted: 0,
             tray_click: None,
@@ -640,6 +643,9 @@ impl App {
         if self.dirty != 0 {
             if self.dirty & topic::TRAY != 0 {
                 self.check_tray();
+            }
+            if !self.chats.is_empty() {
+                self.chat_reminder();
             }
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -1266,11 +1272,24 @@ impl App {
             return;
         }
         if code == FLASH {
+            let mut chat = false;
+            if self.st.cfg.alerts.flashing && h != self.st.active {
+                let exe = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).or_else(|| util::process_path(wins::pid(util::hwnd(h))));
+                if let Some(exe) = exe {
+                    if let Some(client) = Client::from_exe(&exe) {
+                        chat = true;
+                        let pid = wins::pid(util::hwnd(h));
+                        self.chat_flash(Origin { client, pid, hwnd: h, uid: None }, &exe);
+                    }
+                }
+            }
             if h != self.st.active && self.st.attention.insert(h) {
                 self.dirty |= topic::APPS;
                 if let Some(id) = self.st.owner.get(&h).cloned() {
                     self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
-                    self.flashes(id);
+                    if !chat {
+                        self.flashes(id);
+                    }
                 }
             }
             return;
@@ -1445,6 +1464,11 @@ impl App {
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
+            if !self.chats.is_empty() {
+                if let Some(client) = self.st.wins.iter().find(|w| w.hwnd == h).and_then(|w| Client::from_exe(&w.exe)) {
+                    self.chats.clear(client);
+                }
+            }
             self.dirty |= topic::APPS;
         }
         // The time goes to the browser, not to a profile that may be gone tomorrow.
@@ -2864,8 +2888,92 @@ impl App {
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none()) || self.shared()
     }
+    /// A flash carries no message text. Resolve the same app id that a taskbar click would use.
+    fn chat_sender(&self, exe: &str) -> Option<String> {
+        let st = &self.st;
+        if !self.visible || self.game || !st.cfg.alerts.in_pill || !st.cfg.alerts.flashing || self.quiet() {
+            return None;
+        }
+        let mut windows = st.wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe));
+        let muted = |id: &str| !id.is_empty() && st.cfg.alerts.muted.iter().any(|m| m.eq_ignore_ascii_case(id));
+        if muted(exe) || windows.clone().any(|w| w.hwnd == st.active || muted(&w.aumid)) {
+            return None;
+        }
+        let owner = windows.find_map(|w| st.owner.get(&w.hwnd));
+        let app = st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(exe));
+        let id = owner.or_else(|| app.map(|a| &a.id)).map_or(exe, String::as_str);
+        (!muted(id) && !app.is_some_and(|a| muted(&a.id))).then(|| id.to_owned())
+    }
+
+    fn chat_flash(&mut self, source: Origin, exe: &str) {
+        let client = source.client;
+        if !self.chats.flashes(client).starts_burst(Instant::now()) {
+            return;
+        }
+        let Some(id) = self.chat_sender(exe) else { return };
+        if self.st.toast.as_ref().is_some_and(|t| t.until > Instant::now() && (t.note.app == client.name() || self.st.sender(&t.note) == id)) {
+            return;
+        }
+        self.chats.queue(source);
+        self.dirty |= topic::NOTES;
+    }
+
+    /// A Windows toast gets first use of the pill. Recheck focus and mute settings after waiting.
+    fn chat_reminder(&mut self) {
+        let now = Instant::now();
+        if self.st.toast.as_ref().is_some_and(|t| t.until > now) {
+            return;
+        }
+        while let Some(source) = self.chats.pop() {
+            let Some(exe) = util::process_path(source.pid).filter(|p| Client::from_exe(p) == Some(source.client)) else { continue };
+            if let Some(id) = self.chat_sender(&exe) {
+                let note = Self::chat_note(source.client, id);
+                let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+                self.st.toast = Some(Toast { note, until, to: To::Chat(source) });
+                self.st.told_on = self.teller();
+                self.dirty |= topic::NOTES;
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn chat_note(client: Client, aumid: String) -> notify::Note {
+        let app = client.name().to_owned();
+        notify::Note { id: 0, title: app.clone(), app, aumid, body: tr("New message. Click to view").into(), at: util::now(), face: None, link: None, source: None, tray: None, asks: false }
+    }
+
+    fn chat_tray(&mut self, icons: &[tray::Icon]) {
+        for icon in icons.iter().filter(|i| i.available()) {
+            if let Some(key) = icon.pin_key.strip_prefix("app:") {
+                if !matches!(key.split(':').next(), Some("wxwork" | "weixin" | "wechat")) {
+                    continue;
+                }
+            }
+            let Some(old) = self.st.tray.iter().find(|i| i.hwnd == icon.hwnd && i.uid == icon.uid && i.pin_key == icon.pin_key && i.available()) else { continue };
+            let (Some(before), Some(after)) = (&old.image, &icon.image) else { continue };
+            if std::sync::Arc::ptr_eq(before, after) {
+                continue;
+            }
+            let pid = tray::owner_pid(icon);
+            let Some(exe) = util::process_path(pid) else { continue };
+            let Some(client) = Client::from_exe(&exe) else { continue };
+            if self.chats.flashes(client).blink(icon.hwnd, icon.uid, &before.bgra, &after.bgra, Instant::now()) {
+                self.chat_flash(Origin { client, pid, hwnd: icon.hwnd, uid: Some(icon.uid) }, &exe);
+            }
+        }
+    }
+
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
+        if !self.chats.is_empty() {
+            let id = self.st.sender(&n);
+            let exe = self.st.app(&id).map_or(id.as_str(), |app| app.target.as_str());
+            for client in [Client::WeCom, Client::WeChat] {
+                if n.app == client.name() || Client::from_exe(exe) == Some(client) {
+                    self.chats.clear(client);
+                }
+            }
+        }
         // The same thing said twice: by a program and by the phone, or as a balloon that Windows
         // turns into a notification.
         let text = format!("{}\n{}", n.title, n.body);
@@ -3043,6 +3151,9 @@ impl App {
                 for i in v.iter_mut().filter(|i| i.available() && i.tip.trim().is_empty()) {
                     let id = self.st.app_of(util::process_path(tray::owner_pid(i)).unwrap_or_default());
                     i.tip = self.st.app_name(&id);
+                }
+                if self.st.cfg.alerts.flashing && self.st.cfg.alerts.in_pill {
+                    self.chat_tray(&v);
                 }
                 self.st.tray = v;
                 self.tray_pictures();
